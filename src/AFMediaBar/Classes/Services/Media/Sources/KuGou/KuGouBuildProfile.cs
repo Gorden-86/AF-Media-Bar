@@ -53,7 +53,14 @@ internal static class KuGouBuildProfiles
         LegacyPlayerVersion: "1.2.0.523",
         LegacyDurationVersion: "20.1.61.28014");
 
-    private static readonly KuGouBuildProfile[] Profiles = [Latest28014, Legacy27974, Legacy27972];
+    private static readonly KuGouBuildProfile Latest28046 = new(
+        new KuGouMemoryLayout(0x3949F8, 0x02457698, [0x30, 0x118], 0x3956C8, 1000),
+        PlayerFingerprint: new(0x6AC9EC86, 4587520),
+        DurationFingerprint: new(0x6B113F64, 39997440),
+        LegacyPlayerVersion: "1.2.0.523",
+        LegacyDurationVersion: "20.1.71.28046");
+
+    private static readonly KuGouBuildProfile[] Profiles = [Latest28046, Latest28014, Legacy27974, Legacy27972];
 
     /// <summary>先按 PE 构建指纹匹配，再按旧文件版本匹配；都不匹配时返回 null。</summary>
     internal static KuGouBuildProfile? Match(
