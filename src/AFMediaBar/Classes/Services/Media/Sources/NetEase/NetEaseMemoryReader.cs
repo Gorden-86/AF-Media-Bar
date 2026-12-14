@@ -14,15 +14,31 @@ internal interface INetEaseMemoryReader : IDisposable
 }
 
 /// <summary>
-/// 在进程变化、退出或候选失效时替换并释放网易云读取器；多个进程只有恰好一个有效播放者时才发布。
-/// Replaces and disposes the NetEase reader when the process changes, exits, or a candidate fails; publishes only when exactly one process is a valid player.
+/// 在进程变化或退出时替换并释放网易云读取器；多个进程只有恰好一个有效播放者时才发布。
+/// 读取器跟着进程身份走，不跟着"这一轮有没有读到曲目"走：客户端起来了但还没开始播放是很常见的状态，
+/// 一次空读就重建会让它一直做全模块特征码扫描。
+/// Replaces and disposes the NetEase reader when the process changes or exits, and publishes only when exactly one process is a valid player.
+/// A reader follows its process identity, not whether one round happened to read a track: a client that has started but not played yet is a
+/// normal state, and rebuilding on every empty read would keep it scanning module memory forever.
 /// </summary>
 internal sealed class NetEaseMemoryReader : INetEaseMemoryReader
 {
     private const int MaximumCandidates = 8;
     private readonly Func<string, int, (IReadOnlyList<ProcessIdentity.Candidate> Candidates, int? UnreadableProcessId)> _findCandidates;
-    private NetEase? _reader;
-    private int _processId;
+
+    /// <summary>
+    /// 一个进程一个读取器。网易云同时跑好几个同名进程，静默时判断不出谁是播放器，所以先都留着，
+    /// 谁先报出曲目再收窄到谁。
+    /// One reader per process. NetEase runs several same-named processes, and while none of them reports a track there is no way to tell
+    /// which one is the player, so they are all kept until one of them reports.
+    /// </summary>
+    private readonly List<(NetEase Reader, int ProcessId)> _attached = [];
+
+    /// <summary>
+    /// 停止路径在释放线程上跑，轮询在另一个线程上跑，两边都会动附加列表；锁只护集合本身。
+    /// The stop path disposes from its own thread while the poll runs on another; both touch the attachment list, so the list is guarded.
+    /// </summary>
+    private readonly object _gate = new();
 
     public NetEaseMemoryReader()
         : this(ProcessIdentity.Find)
@@ -42,29 +58,85 @@ internal sealed class NetEaseMemoryReader : INetEaseMemoryReader
 
     public (PlayerInfo? Info, int ProcessId) Read(MediaSnapshot session)
     {
+        lock (_gate)
+        {
+            return ReadCore(session);
+        }
+    }
+
+    private (PlayerInfo? Info, int ProcessId) ReadCore(MediaSnapshot session)
+    {
         var expectedTitle = session.IsConnected ? session.Title : null;
         var expectedArtist = session.IsConnected ? session.Artist : null;
         var expectedDuration = session.IsConnected && session.Duration > 0 ? session.Duration : (double?)null;
 
-        // 窗口/进程未变时复用已验证的读取器；身份失效立即释放并重新发现。
-        if (_reader is { } cached && _processId > 0 &&
-            ProcessIdentity.IsExpectedImage(_processId, "cloudmusic.exe", out _))
+        if (_attached.Count == 0)
+            AttachCandidates();
+
+        if (_attached.Count == 0)
+            return (null, 0);
+
+        // 读一遍，顺手把进程退出了或者读内存抛异常的读取器清掉；这两种才说明读取器真的失效了。
+        var readings = new List<(NetEase Reader, PlayerInfo? Info, int ProcessId)>(_attached.Count);
+        foreach (var (reader, processId) in _attached)
         {
-            var info = Read(cached, expectedTitle, expectedArtist, expectedDuration);
-            if (info is not null)
-                return (info, _processId);
-            Dispose();
+            if (!ProcessIdentity.IsExpectedImage(processId, "cloudmusic.exe", out _))
+            {
+                reader.Dispose();
+                continue;
+            }
+
+            var (info, faulted) = Read(reader, expectedTitle, expectedArtist, expectedDuration);
+            if (faulted)
+            {
+                reader.Dispose();
+                continue;
+            }
+
+            readings.Add((reader, info, processId));
         }
 
+        _attached.Clear();
+        _attached.AddRange(readings.Select(item => (item.Reader, item.ProcessId)));
+
+        if (readings.Count == 0)
+            return (null, 0);
+
+        var chosen = SelectCandidate(readings.Select(item => item.Info?.Title ?? string.Empty).ToList());
+        if (chosen < 0)
+        {
+            // 几个进程同时静默，或者同时报出不同曲目：这一轮判不出唯一播放器。读取器留着等下一轮，
+            // 丢掉就意味着下一轮又要对每个进程各扫一遍模块内存。
+            // Several silent processes, or several reporting different tracks: this round cannot name a single player. Keep the
+            // readers for the next round — dropping them would scan each process's module memory again.
+            return (null, readings.Min(item => item.ProcessId));
+        }
+
+        for (var index = 0; index < readings.Count; index++)
+        {
+            if (index != chosen)
+                readings[index].Reader.Dispose();
+        }
+
+        _attached.Clear();
+        _attached.Add((readings[chosen].Reader, readings[chosen].ProcessId));
+        return (readings[chosen].Info, readings[chosen].ProcessId);
+    }
+
+    /// <summary>
+    /// 发现同名进程并逐个附加。构造读取器要做特征码扫描，只在这里做，轮询里不再重复。
+    /// Discovers same-named processes and attaches to each. Building a reader scans module memory, so it only happens here, never in the poll loop.
+    /// </summary>
+    private void AttachCandidates()
+    {
         var (candidates, unreadableProcessId) = _findCandidates("cloudmusic.exe", MaximumCandidates);
         if (candidates.Count == 0)
         {
             if (unreadableProcessId is { } processId)
                 MediaReadDiagnostics.Report("netease", "attach", "无法验证进程映像", processId, "cloudmusic.exe");
-            return (null, 0);
+            return;
         }
 
-        var collected = new List<(NetEase Reader, PlayerInfo Info, int ProcessId)>();
         foreach (var candidate in candidates)
         {
             NetEase? reader = null;
@@ -73,16 +145,8 @@ internal sealed class NetEaseMemoryReader : INetEaseMemoryReader
                 if (!ProcessIdentity.IsExpectedImage(candidate.ProcessId, "cloudmusic.exe", out _))
                     continue;
                 reader = new NetEase(candidate.ProcessId);
-                if (Read(reader, expectedTitle, expectedArtist, expectedDuration) is not { } info)
-                {
-                    reader.Dispose();
-                    continue;
-                }
-
-                collected.Add((reader, info, candidate.ProcessId));
-                // 两个候选都能给出曲目身份才算歧义；只有时间轴的候选不构成"另一个播放器"。
-                if (collected.Count > 1 && SelectCandidate(collected.Select(item => item.Info.Title).ToList()) < 0)
-                    break;
+                _attached.Add((reader, candidate.ProcessId));
+                MediaReadDiagnostics.Info("netease", $"已附加 pid={candidate.ProcessId}");
             }
             catch (Exception exception)
             {
@@ -92,27 +156,8 @@ internal sealed class NetEaseMemoryReader : INetEaseMemoryReader
             }
         }
 
-        var chosen = SelectCandidate(collected.Select(item => item.Info.Title).ToList());
-        if (chosen < 0)
-        {
-            foreach (var item in collected)
-                item.Reader.Dispose();
-            MediaReadDiagnostics.Report("netease", "attach",
-                $"有效候选数={collected.Count} 带元数据={collected.Count(item => !string.IsNullOrWhiteSpace(item.Info.Title))}",
-                0, "cloudmusic.exe");
-            return (null, 0);
-        }
-
-        foreach (var (item, index) in collected.Select((item, index) => (item, index)))
-        {
-            if (index != chosen)
-                item.Reader.Dispose();
-        }
-
-        _reader = collected[chosen].Reader;
-        _processId = collected[chosen].ProcessId;
-        MediaReadDiagnostics.Info("netease", $"已附加 pid={_processId} title=\"{collected[chosen].Info.Title}\"");
-        return (collected[chosen].Info, _processId);
+        if (_attached.Count == 0)
+            MediaReadDiagnostics.Report("netease", "attach", "没有可附加的候选", 0, "cloudmusic.exe");
     }
 
     /// <summary>
@@ -137,24 +182,33 @@ internal sealed class NetEaseMemoryReader : INetEaseMemoryReader
         return withMetadata.Count == 0 && titles.Count == 1 ? 0 : -1;
     }
 
-    private static PlayerInfo? Read(NetEase reader, string? expectedTitle, string? expectedArtist,
+    /// <summary>
+    /// 读一次播放状态。返回的 Faulted 用来区分"没在播"和"读内存失败"：
+    /// 前者是正常状态，读取器还可以继续用；后者说明读取器跟着进程一起失效了。
+    /// Reads the playback state once. Faulted separates "nothing playing" — a normal state where the reader stays usable —
+    /// from "the read itself failed", which means the reader died with the process.
+    /// </summary>
+    private static (PlayerInfo? Info, bool Faulted) Read(NetEase reader, string? expectedTitle, string? expectedArtist,
         double? expectedDuration)
     {
         try
         {
-            return reader.GetPlayerInfo(expectedTitle, expectedArtist, expectedDuration);
+            return (reader.GetPlayerInfo(expectedTitle, expectedArtist, expectedDuration), false);
         }
         catch (Exception exception)
         {
             Debug.WriteLine($"[NetEaseMemoryReader] Read failed: {exception.Message}");
-            return null;
+            return (null, true);
         }
     }
 
     public void Dispose()
     {
-        _reader?.Dispose();
-        _reader = null;
-        _processId = 0;
+        lock (_gate)
+        {
+            foreach (var (reader, _) in _attached)
+                reader.Dispose();
+            _attached.Clear();
+        }
     }
 }
